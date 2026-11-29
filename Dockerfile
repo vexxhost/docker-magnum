@@ -10,7 +10,7 @@ ADD https://get.helm.sh/helm-v${HELM_VERSION}-${TARGETOS}-${TARGETARCH}.tar.gz /
 RUN tar -xzf /helm.tar.gz
 RUN mv /${TARGETOS}-${TARGETARCH}/helm /usr/bin/helm
 
-FROM ghcr.io/vexxhost/openstack-venv-builder:2024.1@sha256:dec72bd91f4deccf7ba98771f54730f2f8134d372cd9d6a5706b38bd1631d3c8 AS build
+FROM ghcr.io/vexxhost/openstack-venv-builder:2024.1@sha256:17913e4ad21ac4340e804237fe3641849795c2ce09111ea0f8bb8db41349645d AS build
 ENV UV_INDEX=https://packages.vexxhost.com/pypi/openstack/simple/
 ARG MAGNUM_VERSION=18.0.1+a8e.2.0
 RUN <<EOF bash -xe

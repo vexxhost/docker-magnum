@@ -1,0 +1,220 @@
+From 6d657b2cb696c7fbfc322ccba1b031fa700b8842 Mon Sep 17 00:00:00 2001
+From: Michal Nasiadka <mnasiadka@gmail.com>
+Date: Fri, 29 May 2026 10:49:44 +0200
+Subject: [PATCH] UPSTREAM: <carry>: [stable-only] Handle trust creation
+ failure when using appcred
+
+Keystone CVE-2026-43000 blocks all application credential tokens
+(including unrestricted ones) from managing trusts. When a federated
+user authenticates via an application credential and then requests a
+cluster, Magnum's trust creation now fails with HTTP 403 and an
+opaque TrustCreateFailed error that gives no guidance.
+
+Compatible with pre-CVE Keystone: the trust creation is attempted
+regardless; unrestricted application credentials continue to work
+on older Keystone deployments that allow them.
+
+Change-Id: I089f7948eae19ba6b263a8bb428be9d6b9e65109
+Signed-off-by: Michal Nasiadka <mnasiadka@gmail.com>
+(cherry picked from commit 48049ea2ee74151a7b38bb05085df5f3d777fa53)
+Signed-off-by: Mohammed Naser <mnaser@vexxhost.com>
+---
+ magnum/common/exception.py                    |  6 ++
+ magnum/common/keystone.py                     | 12 +++
+ .../handlers/common/trust_manager.py          |  2 +
+ magnum/tests/unit/common/test_keystone.py     | 79 +++++++++++++++++++
+ .../handlers/common/test_trust_manager.py     | 28 +++++++
+ 5 files changed, 127 insertions(+)
+
+diff --git a/magnum/common/exception.py b/magnum/common/exception.py
+index 14dbad0b..31946896 100644
+--- a/magnum/common/exception.py
++++ b/magnum/common/exception.py
+@@ -369,6 +369,12 @@ class ExternalNetworkNotFound(ResourceNotFound):
+     code = 400
+ 
+ 
++class ApplicationCredentialTrustForbidden(NotAuthorized):
++    message = _("Application credential tokens cannot create trusts. "
++                "Re-authenticate using a password or federated token "
++                "(not an application credential) before creating a cluster.")
++
++
+ class TrustCreateFailed(MagnumException):
+     message = _("Failed to create trust for trustee %(trustee_user_id)s.")
+ 
+diff --git a/magnum/common/keystone.py b/magnum/common/keystone.py
+index 6354ee7d..056e018c 100644
+--- a/magnum/common/keystone.py
++++ b/magnum/common/keystone.py
+@@ -195,6 +195,13 @@ class KeystoneClientV3(object):
+ 
+         return self._trustee_domain_id
+ 
++    def _is_application_credential_token(self):
++        token_info = getattr(self.context, 'auth_token_info', None)
++        if not token_info:
++            return False
++        methods = token_info.get('token', {}).get('methods', [])
++        return 'application_credential' in methods
++
+     def create_trust(self, trustee_user):
+         trustor_user_id = self.session.get_user_id()
+         trustor_project_id = self.session.get_project_id()
+@@ -213,6 +220,11 @@ class KeystoneClientV3(object):
+                 impersonation=True,
+                 allow_redelegation=False,
+                 role_names=roles)
++        except (kc_exception.Forbidden, ka_exception.Forbidden):
++            if self._is_application_credential_token():
++                raise exception.ApplicationCredentialTrustForbidden()
++            LOG.exception('Failed to create trust')
++            raise exception.TrustCreateFailed(trustee_user_id=trustee_user)
+         except Exception:
+             LOG.exception('Failed to create trust')
+             raise exception.TrustCreateFailed(
+diff --git a/magnum/conductor/handlers/common/trust_manager.py b/magnum/conductor/handlers/common/trust_manager.py
+index 9765a921..67b9d40e 100644
+--- a/magnum/conductor/handlers/common/trust_manager.py
++++ b/magnum/conductor/handlers/common/trust_manager.py
+@@ -35,6 +35,8 @@ def create_trustee_and_trust(osc, cluster):
+             cluster.trustee_user_id)
+         cluster.trust_id = trust.id
+ 
++    except exception.ApplicationCredentialTrustForbidden:
++        raise
+     except Exception:
+         LOG.exception(
+             'Failed to create trustee and trust for Cluster: %s',
+diff --git a/magnum/tests/unit/common/test_keystone.py b/magnum/tests/unit/common/test_keystone.py
+index 6e1e5e5e..62c76797 100644
+--- a/magnum/tests/unit/common/test_keystone.py
++++ b/magnum/tests/unit/common/test_keystone.py
+@@ -178,6 +178,85 @@ class KeystoneClientTest(base.TestCase):
+             trustee_user='888888', role_names=['role3'],
+             impersonation=True)
+ 
++    @mock.patch('keystoneauth1.session.Session')
++    def test_create_trust_forbidden_with_application_credential(
++            self, mock_session, mock_ks):
++        """Keystone CVE fix blocks app cred tokens; descriptive error."""
++        mock_session.return_value.get_user_id.return_value = '123456'
++        mock_session.return_value.get_project_id.return_value = '654321'
++        mock_ks.return_value.trusts.create.side_effect = (
++            kc_exception.Forbidden())
++
++        self.ctx.roles = ['role1']
++        self.ctx.auth_token_info = {
++            'token': {'methods': ['application_credential']}
++        }
++        ks_client = keystone.KeystoneClientV3(self.ctx)
++
++        self.assertRaises(
++            exception.ApplicationCredentialTrustForbidden,
++            ks_client.create_trust,
++            trustee_user='888888')
++
++    @mock.patch('keystoneauth1.session.Session')
++    def test_create_trust_forbidden_with_application_credential_ka(
++            self, mock_session, mock_ks):
++        """Same as above but with keystoneauth1 Forbidden."""
++        mock_session.return_value.get_user_id.return_value = '123456'
++        mock_session.return_value.get_project_id.return_value = '654321'
++        mock_ks.return_value.trusts.create.side_effect = (
++            ka_exception.Forbidden())
++
++        self.ctx.roles = ['role1']
++        self.ctx.auth_token_info = {
++            'token': {'methods': ['application_credential']}
++        }
++        ks_client = keystone.KeystoneClientV3(self.ctx)
++
++        self.assertRaises(
++            exception.ApplicationCredentialTrustForbidden,
++            ks_client.create_trust,
++            trustee_user='888888')
++
++    @mock.patch('keystoneauth1.session.Session')
++    def test_create_trust_forbidden_non_app_cred_raises_generic(
++            self, mock_session, mock_ks):
++        """Forbidden for other reasons keeps the generic TrustCreateFailed."""
++        mock_session.return_value.get_user_id.return_value = '123456'
++        mock_session.return_value.get_project_id.return_value = '654321'
++        mock_ks.return_value.trusts.create.side_effect = (
++            kc_exception.Forbidden())
++
++        self.ctx.roles = ['role1']
++        self.ctx.auth_token_info = {
++            'token': {'methods': ['password']}
++        }
++        ks_client = keystone.KeystoneClientV3(self.ctx)
++
++        self.assertRaises(
++            exception.TrustCreateFailed,
++            ks_client.create_trust,
++            trustee_user='888888')
++
++    @mock.patch('keystoneauth1.session.Session')
++    def test_create_trust_unrestricted_app_cred_old_keystone(
++            self, mock_session, mock_ks):
++        """Pre-CVE keystone allows unrestricted app creds; trust is created."""
++        mock_session.return_value.get_user_id.return_value = '123456'
++        mock_session.return_value.get_project_id.return_value = '654321'
++        mock_trust = mock.MagicMock()
++        mock_ks.return_value.trusts.create.return_value = mock_trust
++
++        self.ctx.roles = ['role1']
++        self.ctx.auth_token_info = {
++            'token': {'methods': ['application_credential']}
++        }
++        ks_client = keystone.KeystoneClientV3(self.ctx)
++
++        result = ks_client.create_trust(trustee_user='888888')
++
++        self.assertEqual(mock_trust, result)
++
+     @mock.patch('magnum.common.keystone.KeystoneClientV3.trustee_domain_id')
+     def test_create_trustee(self, mock_tdi, mock_ks):
+         expected_username = '_username'
+diff --git a/magnum/tests/unit/conductor/handlers/common/test_trust_manager.py b/magnum/tests/unit/conductor/handlers/common/test_trust_manager.py
+index 8741b281..c971e94d 100644
+--- a/magnum/tests/unit/conductor/handlers/common/test_trust_manager.py
++++ b/magnum/tests/unit/conductor/handlers/common/test_trust_manager.py
+@@ -74,6 +74,34 @@ class TrustManagerTestCase(base.BaseTestCase):
+                           self.osc,
+                           mock_cluster)
+ 
++    @patch('magnum.common.utils.generate_password')
++    def test_create_trustee_and_trust_app_cred_forbidden_propagates(
++            self, mock_generate_password):
++        """ApplicationCredentialTrustForbidden must propagate with its message.
++
++        If it were caught and re-raised as TrusteeOrTrustToClusterFailed the
++        actionable error message would be lost and the API caller would get no
++        guidance on how to fix the issue.
++        """
++        mock_password = "password_mock"
++        mock_generate_password.return_value = mock_password
++        mock_cluster = mock.MagicMock()
++        mock_cluster.uuid = 'mock_cluster_uuid'
++        mock_cluster.project_id = 'mock_cluster_project_id'
++        mock_keystone = mock.MagicMock()
++        mock_trustee = mock.MagicMock()
++        mock_trustee.id = 'mock_trustee_id'
++        mock_trustee.name = 'mock_trustee_username'
++        self.osc.keystone.return_value = mock_keystone
++        mock_keystone.create_trustee.return_value = mock_trustee
++        mock_keystone.create_trust.side_effect = (
++            exception.ApplicationCredentialTrustForbidden())
++
++        self.assertRaises(exception.ApplicationCredentialTrustForbidden,
++                          trust_manager.create_trustee_and_trust,
++                          self.osc,
++                          mock_cluster)
++
+     def test_delete_trustee_and_trust(self):
+         mock_cluster = mock.MagicMock()
+         mock_cluster.trust_id = 'trust_id'
+-- 
+2.43.0
+

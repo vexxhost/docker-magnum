@@ -17,7 +17,14 @@ jobs:
       packages: write
       pull-requests: write
     steps:
+      - uses: vexxhost/docker-atmosphere/.github/actions/checkout@476594ce80570ebdcfc741e272d94543ff8422fa # main
+        with:
+          repository: openstack/magnum
+          ref: f42d598b5799b03bab3cc7f01ddfa5d65e382e95 # stable/2025.2
+
       - uses: vexxhost/docker-atmosphere/.github/actions/build-image@476594ce80570ebdcfc741e272d94543ff8422fa # main
         with:
           image-name: magnum
+          build-contexts: |
+            magnum=openstack/magnum
           push: ${{ github.event_name != 'pull_request' }}

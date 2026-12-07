@@ -11,12 +11,11 @@ RUN tar -xzf /helm.tar.gz
 RUN mv /${TARGETOS}-${TARGETARCH}/helm /usr/bin/helm
 
 FROM ghcr.io/vexxhost/openstack-venv-builder:2024.2@sha256:dc79ab7fa619f8c0ae2b578a7c698ad978e4fc8b5728ede2ee1899ee1a0f0949 AS build
-ENV UV_INDEX=https://packages.vexxhost.com/pypi/openstack/simple/
-ARG MAGNUM_VERSION=19.0.1+a8e.0.0
-RUN <<EOF bash -xe
+RUN \
+  --mount=type=bind,from=magnum,source=/,target=/src/magnum,readwrite <<EOF bash -xe
 uv pip install \
-    --constraint /upper-constraints.txt \
-        "magnum==${MAGNUM_VERSION}" \
+    --constraint /upper-constraints\.txt \
+        /src/magnum \
         magnum-cluster-api==0.39.0
 EOF
 

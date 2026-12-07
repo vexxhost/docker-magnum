@@ -1,0 +1,1458 @@
+From b14c3f9c7cfa309fbfc84cf25f00b2d27e1793cc Mon Sep 17 00:00:00 2001
+From: Mohammed Naser <mnaser@vexxhost.com>
+Date: Mon, 7 Dec 2026 17:47:40 +0000
+Subject: [PATCH] UPSTREAM: <carry>: Add synchronous API-level driver
+ validation hooks
+
+Allow Magnum drivers to validate ClusterTemplate, Cluster, NodeGroup,
+and cluster action (resize/upgrade) requests synchronously inside
+magnum-api before persisting database changes or dispatching
+asynchronous RPC calls to magnum-conductor.
+
+Changes:
+- Add Driver.get_driver_for_cluster_template() and default no-op
+  validation hooks on magnum.drivers.common.driver.Driver:
+  validate_cluster_template_create, validate_cluster_template_update,
+  validate_cluster_create, validate_cluster_update,
+  validate_cluster_resize, validate_cluster_upgrade,
+  validate_nodegroup_create, and validate_nodegroup_update.
+- Add driver-resolution helpers in magnum.api.validation and update
+  enforce_cluster_type_supported to honor cluster_template.driver.
+- Invoke the validation hooks from ClusterTemplatesController,
+  ClustersController, NodeGroupController, and ActionsController so
+  driver validation exceptions reject requests synchronously with HTTP
+  4xx errors.
+- Add unit tests and a release note.
+
+Conflicts:
+    magnum/api/controllers/v1/cluster_actions.py
+    magnum/api/controllers/v1/cluster_template.py
+    magnum/api/controllers/v1/nodegroup.py
+    magnum/api/validation.py
+    magnum/drivers/common/driver.py
+    magnum/tests/unit/api/controllers/v1/test_cluster_actions.py
+    magnum/tests/unit/api/test_validation.py
+
+Adapted for stable/2024.2 (predating 2025.1 validate_master_size /
+validate_master_resize and root volume size validation).
+
+APIImpact
+Upstream: https://review.opendev.org/c/openstack/magnum/+/1019142
+Change-Id: I118820ce1c942b1e0b918a82be2eab8fc501cd16
+(cherry picked from commit dda4b29df7c181562500da2e2cba24f1f017c177)
+Signed-off-by: Mohammed Naser <mnaser@vexxhost.com>
+---
+ magnum/api/controllers/v1/cluster.py          |  68 ++++--
+ magnum/api/controllers/v1/cluster_actions.py  |  26 ++-
+ magnum/api/controllers/v1/cluster_template.py |  37 +++-
+ magnum/api/controllers/v1/nodegroup.py        |  18 ++
+ magnum/api/validation.py                      |  83 +++++++-
+ magnum/drivers/common/driver.py               | 146 ++++++++++++-
+ .../unit/api/controllers/v1/test_cluster.py   | 113 ++++++++++
+ .../controllers/v1/test_cluster_actions.py    | 102 +++++++++
+ .../controllers/v1/test_cluster_template.py   | 117 ++++++++++-
+ .../unit/api/controllers/v1/test_nodegroup.py |  68 ++++++
+ magnum/tests/unit/api/test_validation.py      |  72 +++++++
+ magnum/tests/unit/drivers/test_driver.py      | 198 ++++++++++++++++++
+ ...lidation-with-driver-9a4e7c2d8f1b3056.yaml |  21 ++
+ 13 files changed, 1033 insertions(+), 36 deletions(-)
+ create mode 100644 magnum/tests/unit/drivers/test_driver.py
+ create mode 100644 releasenotes/notes/api-validation-with-driver-9a4e7c2d8f1b3056.yaml
+
+diff --git a/magnum/api/controllers/v1/cluster.py b/magnum/api/controllers/v1/cluster.py
+index cc4986a3..f39201d9 100644
+--- a/magnum/api/controllers/v1/cluster.py
++++ b/magnum/api/controllers/v1/cluster.py
+@@ -562,6 +562,18 @@ class ClustersController(base.Controller):
+         master_count = cluster_dict.pop('master_count')
+         new_cluster = objects.Cluster(context, **cluster_dict)
+         new_cluster.uuid = uuid.uuid4()
++
++        validation_cluster = validation.prepare_object_for_validation(
++            new_cluster)
++        validation_cluster.cluster_template = cluster_template.obj_clone()
++        validation_cluster.obj_reset_changes(['cluster_template'])
++
++        cluster_driver = validation.get_driver_for_cluster_template(
++            cluster_template)
++        cluster_driver.validate_cluster_create(
++            context, validation_cluster,
++            master_count=master_count, node_count=node_count)
++
+         pecan.request.rpcapi.cluster_create_async(new_cluster,
+                                                   master_count, node_count,
+                                                   cluster.create_timeout)
+@@ -581,8 +593,6 @@ class ClustersController(base.Controller):
+         (cluster, node_count,
+          health_status,
+          health_status_reason) = self._patch(cluster_ident, patch)
+-        if node_count == 0:
+-            raise exception.ZeroNodeCountNotSupported()
+         pecan.request.rpcapi.cluster_update_async(cluster, node_count,
+                                                   health_status,
+                                                   health_status_reason)
+@@ -602,8 +612,6 @@ class ClustersController(base.Controller):
+         (cluster, node_count,
+          health_status,
+          health_status_reason) = self._patch(cluster_ident, patch)
+-        if node_count == 0:
+-            raise exception.ZeroNodeCountNotSupported()
+         pecan.request.rpcapi.cluster_update_async(cluster, node_count,
+                                                   health_status,
+                                                   health_status_reason,
+@@ -630,6 +638,45 @@ class ClustersController(base.Controller):
+                                                   rollback)
+         return ClusterID(cluster.uuid)
+ 
++    def _has_node_count_patch(self, patch):
++        return any(p['path'] == '/node_count' for p in patch)
++
++    def _validate_cluster_patch_with_driver(self, context, cluster,
++                                            new_cluster, changed_fields,
++                                            node_count):
++        cluster_driver = validation.get_driver_for_cluster(
++            context, cluster, ignore_missing=True)
++        if cluster_driver is None:
++            return
++        updated_cluster = cluster.obj_clone()
++        for field in changed_fields:
++            if field in objects.Cluster.fields:
++                val = getattr(new_cluster, field)
++                if val == wtypes.Unset:
++                    val = None
++                setattr(updated_cluster, field, val)
++        cluster_driver.validate_cluster_update(
++            context, updated_cluster, set(changed_fields),
++            node_count=node_count)
++
++    def _resolve_patch_node_count(self, cluster, new_cluster, patch, delta):
++        # NOTE(brtknr): cluster.node_count is the size of the whole cluster
++        # which includes non-default nodegroups. However cluster_update expects
++        # node_count to be the size of the default_ng_worker therefore return
++        # this value unless the patch object says otherwise.
++        default_count = cluster.default_ng_worker.node_count
++        node_count = (new_cluster.node_count
++                      if self._has_node_count_patch(patch)
++                      else default_count)
++        if node_count == 0 and pecan.request.version.minor < 10:
++            raise exception.ZeroNodeCountNotSupported()
++        changed_fields = set(delta)
++        if node_count != default_count:
++            changed_fields.add('node_count')
++        else:
++            changed_fields.discard('node_count')
++        return node_count, changed_fields
++
+     def _patch(self, cluster_ident, patch):
+         context = pecan.request.context
+         if context.is_admin:
+@@ -660,14 +707,11 @@ class ClustersController(base.Controller):
+ 
+         validation.validate_cluster_properties(delta)
+ 
+-        # NOTE(brtknr): cluster.node_count is the size of the whole cluster
+-        # which includes non-default nodegroups. However cluster_update expects
+-        # node_count to be the size of the default_ng_worker therefore return
+-        # this value unless the patch object says otherwise.
+-        node_count = cluster.default_ng_worker.node_count
+-        for p in patch:
+-            if p['path'] == '/node_count':
+-                node_count = p.get('value') or new_cluster.node_count
++        node_count, changed_fields = self._resolve_patch_node_count(
++            cluster, new_cluster, patch, delta)
++
++        self._validate_cluster_patch_with_driver(
++            context, cluster, new_cluster, changed_fields, node_count)
+ 
+         return (cluster, node_count,
+                 new_cluster.health_status, new_cluster.health_status_reason)
+diff --git a/magnum/api/controllers/v1/cluster_actions.py b/magnum/api/controllers/v1/cluster_actions.py
+index 7684d2ba..220de8c3 100644
+--- a/magnum/api/controllers/v1/cluster_actions.py
++++ b/magnum/api/controllers/v1/cluster_actions.py
+@@ -18,6 +18,7 @@ from magnum.api.controllers import base
+ from magnum.api.controllers.v1 import types
+ from magnum.api import expose
+ from magnum.api import utils as api_utils
++from magnum.api import validation
+ from magnum.common import exception
+ from magnum.common import policy
+ from magnum import objects
+@@ -130,6 +131,17 @@ class ActionsController(base.Controller):
+                 nodegroup=nodegroup.name, min_nc=nodegroup.min_node_count,
+                 max_nc=nodegroup.max_node_count)
+ 
++        cluster_driver = validation.get_driver_for_cluster(
++            context, cluster, ignore_missing=True)
++        if cluster_driver is not None:
++            nodes_to_remove = (
++                list(cluster_resize_req.nodes_to_remove)
++                if cluster_resize_req.nodes_to_remove is not None
++                else None
++            )
++            cluster_driver.validate_cluster_resize(
++                context, cluster.obj_clone(), cluster_resize_req.node_count,
++                nodes_to_remove, nodegroup.obj_clone())
+         pecan.request.rpcapi.cluster_resize_async(
+             cluster,
+             cluster_resize_req.node_count,
+@@ -183,9 +195,21 @@ class ActionsController(base.Controller):
+                                    cluster.cluster_template.name)
+                 raise exception.InvalidClusterTemplateForUpgrade(reason=reason)
+ 
++        max_batch_size = (
++            None if cluster_upgrade_req.max_batch_size == wtypes.Unset
++            else cluster_upgrade_req.max_batch_size
++        )
++
++        cluster_driver = validation.get_driver_for_cluster(
++            context, cluster, ignore_missing=True)
++        if cluster_driver is not None:
++            cluster_driver.validate_cluster_upgrade(
++                context, cluster.obj_clone(), new_cluster_template.obj_clone(),
++                max_batch_size, nodegroup.obj_clone())
++
+         pecan.request.rpcapi.cluster_upgrade(
+             cluster,
+             new_cluster_template,
+-            cluster_upgrade_req.max_batch_size,
++            max_batch_size,
+             nodegroup)
+         return ClusterID(cluster.uuid)
+diff --git a/magnum/api/controllers/v1/cluster_template.py b/magnum/api/controllers/v1/cluster_template.py
+index 997ad53c..6863dc70 100644
+--- a/magnum/api/controllers/v1/cluster_template.py
++++ b/magnum/api/controllers/v1/cluster_template.py
+@@ -420,6 +420,23 @@ class ClusterTemplatesController(base.Controller):
+                                   do_raise=False):
+                 raise exception.ClusterTemplatePublishDenied()
+ 
++        # explicitly define labels as empty dict if not defined
++        cluster_template_dict.setdefault("labels", {})
++
++        # NOTE(yuywz): We will generate a random human-readable name for
++        # cluster_template if the name is not specified by user.
++        arg_name = cluster_template_dict.get('name')
++        name = arg_name or self._generate_name_for_cluster_template(context)
++        cluster_template_dict['name'] = name
++
++        new_cluster_template = objects.ClusterTemplate(context,
++                                                       **cluster_template_dict)
++        cluster_driver = validation.get_driver_for_cluster_template(
++            new_cluster_template)
++        cluster_driver.validate_cluster_template_create(
++            context,
++            validation.prepare_object_for_validation(new_cluster_template))
++
+         if (cluster_template.docker_storage_driver in ('devicemapper',
+                                                        'overlay')):
+             warnings.warn(self._devicemapper_overlay_deprecation_note,
+@@ -432,14 +449,6 @@ class ClusterTemplatesController(base.Controller):
+                           DeprecationWarning)
+             LOG.warning(self._coreos_deprecation_note)
+ 
+-        # NOTE(yuywz): We will generate a random human-readable name for
+-        # cluster_template if the name is not specified by user.
+-        arg_name = cluster_template_dict.get('name')
+-        name = arg_name or self._generate_name_for_cluster_template(context)
+-        cluster_template_dict['name'] = name
+-
+-        new_cluster_template = objects.ClusterTemplate(context,
+-                                                       **cluster_template_dict)
+         new_cluster_template.create()
+         # Set the HTTP Location Header
+         pecan.response.location = link.build_url('clustertemplates',
+@@ -499,6 +508,18 @@ class ClusterTemplatesController(base.Controller):
+             if cluster_template[field] != patch_val:
+                 cluster_template[field] = patch_val
+ 
++        changed_fields = cluster_template.obj_what_changed()
++        ignore_missing = not (
++            'driver' in changed_fields or
++            (not cluster_template.driver and
++             bool(changed_fields & {'server_type', 'cluster_distro', 'coe'}))
++        )
++        cluster_driver = validation.get_driver_for_cluster_template(
++            cluster_template, ignore_missing=ignore_missing)
++        if cluster_driver is not None:
++            cluster_driver.validate_cluster_template_update(
++                context, cluster_template.obj_clone(), changed_fields)
++
+         if (cluster_template.docker_storage_driver in ('devicemapper',
+                                                        'overlay')):
+             warnings.warn(self._devicemapper_overlay_deprecation_note,
+diff --git a/magnum/api/controllers/v1/nodegroup.py b/magnum/api/controllers/v1/nodegroup.py
+index dd7a1b9f..30ae3b0d 100644
+--- a/magnum/api/controllers/v1/nodegroup.py
++++ b/magnum/api/controllers/v1/nodegroup.py
+@@ -24,6 +24,7 @@ from magnum.api.controllers.v1 import collection
+ from magnum.api.controllers.v1 import types
+ from magnum.api import expose
+ from magnum.api import utils as api_utils
++from magnum.api import validation
+ from magnum.common import exception
+ from magnum.common import policy
+ from magnum import objects
+@@ -356,6 +357,14 @@ class NodeGroupController(base.Controller):
+ 
+         new_obj = objects.NodeGroup(context, **nodegroup_dict)
+         new_obj.uuid = uuid.uuid4()
++
++        cluster_driver = validation.get_driver_for_cluster(
++            context, cluster, ignore_missing=True)
++        if cluster_driver is not None:
++            cluster_driver.validate_nodegroup_create(
++                context, cluster.obj_clone(),
++                validation.prepare_object_for_validation(new_obj))
++
+         pecan.request.rpcapi.nodegroup_create_async(cluster, new_obj)
+         return NodeGroup.convert(new_obj)
+ 
+@@ -416,4 +425,13 @@ class NodeGroupController(base.Controller):
+                 nodegroup[field] = patch_val
+         _validate_node_count(nodegroup)
+ 
++        cluster = api_utils.get_resource('Cluster', cluster_uuid)
++        changed_fields = nodegroup.obj_what_changed()
++        cluster_driver = validation.get_driver_for_cluster(
++            context, cluster, ignore_missing=True)
++        if cluster_driver is not None:
++            cluster_driver.validate_nodegroup_update(
++                context, cluster.obj_clone(), nodegroup.obj_clone(),
++                changed_fields)
++
+         return nodegroup
+diff --git a/magnum/api/validation.py b/magnum/api/validation.py
+index 9d695750..0e57525a 100644
+--- a/magnum/api/validation.py
++++ b/magnum/api/validation.py
+@@ -15,9 +15,11 @@
+ 
+ import decorator
+ 
+-import pecan
+-
+ from keystoneauth1 import exceptions as ka_exception
++from oslo_log import log as logging
++from oslo_versionedobjects import base as ovo_base
++from oslo_versionedobjects import fields as ovo_fields
++import pecan
+ 
+ from magnum.api import utils as api_utils
+ from magnum.common import clients
+@@ -28,6 +30,12 @@ from magnum.i18n import _
+ from magnum import objects
+ 
+ CONF = magnum.conf.CONF
++LOG = logging.getLogger(__name__)
++
++_MISSING_DRIVER_EXCEPTIONS = (
++    exception.ClusterTypeNotSupported,
++    exception.ClusterDriverNotSupported,
++)
+ 
+ cluster_update_allowed_properties = set(['node_count', 'health_status',
+                                          'health_status_reason'])
+@@ -54,10 +62,7 @@ def enforce_cluster_type_supported():
+         cluster = args[1]
+         cluster_template = objects.ClusterTemplate.get(
+             pecan.request.context, cluster.cluster_template_id)
+-        cluster_type = (cluster_template.server_type,
+-                        cluster_template.cluster_distro,
+-                        cluster_template.coe)
+-        driver.Driver.get_driver(*cluster_type)
++        driver.Driver.get_driver_for_cluster_template(cluster_template)
+         return func(*args, **kwargs)
+ 
+     return wrapper
+@@ -90,6 +95,72 @@ def enforce_driver_supported():
+     return wrapper
+ 
+ 
++def _get_object_uuid(obj):
++    if isinstance(obj, ovo_base.VersionedObject):
++        return obj.uuid if obj.obj_attr_is_set('uuid') else None
++    return getattr(obj, 'uuid', None)
++
++
++def prepare_object_for_validation(obj):
++    """Return a clone of an unsaved VersionedObject with defaults populated.
++
++    Unsaved oslo_versionedobjects leave omitted optional fields unset, which
++    raises NotImplementedError or ObjectError on attribute access. Cloning and
++    populating unset fields to their defaults or None lets driver validation
++    hooks read attributes safely without mutating the object persisted to the
++    database or sent over RPC. Non-nullable fields without defaults (such as
++    ``id`` on unsaved objects) remain unset.
++    """
++    clone = obj.obj_clone()
++    populated = []
++    for name, field in clone.fields.items():
++        if clone.obj_attr_is_set(name) or name == 'cluster_template':
++            continue
++        if field.default is not ovo_fields.UnspecifiedDefault:
++            setattr(clone, name, field.default)
++            populated.append(name)
++        elif field.nullable:
++            setattr(clone, name, None)
++            populated.append(name)
++    if populated:
++        clone.obj_reset_changes(populated)
++    return clone
++
++
++def get_driver_for_cluster_template(cluster_template, ignore_missing=False):
++    """Resolve the driver for a ClusterTemplate.
++
++    When ignore_missing is True and no matching driver is loaded or enabled,
++    log a warning and return None so operations on legacy resources are not
++    blocked.
++    """
++    try:
++        return driver.Driver.get_driver_for_cluster_template(cluster_template)
++    except _MISSING_DRIVER_EXCEPTIONS as exc:
++        if not ignore_missing:
++            raise
++        LOG.warning("Skipping driver validation for cluster template %s: %s",
++                    _get_object_uuid(cluster_template), exc)
++        return None
++
++
++def get_driver_for_cluster(context, cluster, ignore_missing=False):
++    """Resolve the driver for a Cluster.
++
++    When ignore_missing is True and no matching driver is loaded or enabled,
++    log a warning and return None so operations on legacy resources are not
++    blocked.
++    """
++    try:
++        return driver.Driver.get_driver_for_cluster(context, cluster)
++    except _MISSING_DRIVER_EXCEPTIONS as exc:
++        if not ignore_missing:
++            raise
++        LOG.warning("Skipping driver validation for cluster %s: %s",
++                    _get_object_uuid(cluster), exc)
++        return None
++
++
+ def enforce_cluster_volume_storage_size():
+     @decorator.decorator
+     def wrapper(func, *args, **kwargs):
+diff --git a/magnum/drivers/common/driver.py b/magnum/drivers/common/driver.py
+index d4c8dbed..20dc6758 100644
+--- a/magnum/drivers/common/driver.py
++++ b/magnum/drivers/common/driver.py
+@@ -17,6 +17,7 @@ import abc
+ import importlib_metadata as metadata
+ from oslo_config import cfg
+ from oslo_log import log as logging
++from oslo_versionedobjects import base as ovo_base
+ from stevedore import driver
+ from stevedore import exception as stevedore_exception
+ 
+@@ -122,18 +123,31 @@ class Driver(object, metaclass=abc.ABCMeta):
+         :return: class
+         """
+ 
+-        definition_map = cls.get_drivers()
+         cluster_type = (server_type, os, coe)
+ 
+         # if driver_name is specified, use that
+         if driver_name:
++            if driver_name in CONF.drivers.disabled_drivers:
++                raise exception.ClusterDriverNotSupported(
++                    driver_name=driver_name)
+             try:
+-                found = driver.DriverManager("magnum.drivers",
+-                                             driver_name).driver()
+-                return found
++                driver_cls = driver.DriverManager("magnum.drivers",
++                                                  driver_name).driver
+             except stevedore_exception.NoMatches:
+                 raise exception.ClusterDriverNotSupported(
+                     driver_name=driver_name)
++            if (driver_cls.beta and
++                    driver_name not in CONF.drivers.enabled_beta_drivers):
++                LOG.info("Driver %s is beta "
++                         "and needs to be explicitly enabled with "
++                         "[drivers]/enabled_beta_drivers.", driver_name)
++                raise exception.ClusterTypeNotSupported(
++                    server_type=server_type,
++                    os=os,
++                    coe=coe)
++            return driver_cls()
++
++        definition_map = cls.get_drivers()
+ 
+         if cluster_type not in definition_map:
+             raise exception.ClusterTypeNotSupported(
+@@ -158,12 +172,34 @@ class Driver(object, metaclass=abc.ABCMeta):
+         return driver.DriverManager("magnum.drivers",
+                                     driver_info['entry_point_name']).driver()
+ 
++    @classmethod
++    def get_driver_for_cluster_template(cls, cluster_template):
++        """Return the driver instance for the given ClusterTemplate."""
++        driver_name = (
++            cluster_template.driver
++            if not isinstance(cluster_template, ovo_base.VersionedObject) or
++            cluster_template.obj_attr_is_set('driver')
++            else None
++        )
++        return cls.get_driver(cluster_template.server_type,
++                              cluster_template.cluster_distro,
++                              cluster_template.coe,
++                              driver_name)
++
+     @classmethod
+     def get_driver_for_cluster(cls, context, cluster):
+-        ct = cluster_template.ClusterTemplate.get_by_uuid(
+-            context, cluster.cluster_template_id)
+-        return cls.get_driver(ct.server_type, ct.cluster_distro, ct.coe,
+-                              ct.driver)
++        if (isinstance(cluster, ovo_base.VersionedObject) and
++                cluster.obj_attr_is_set('cluster_template') and
++                cluster.cluster_template is not None and
++                (not cluster.obj_attr_is_set('cluster_template_id') or
++                 (cluster.cluster_template.obj_attr_is_set('uuid') and
++                  cluster.cluster_template.uuid ==
++                  cluster.cluster_template_id))):
++            ct = cluster.cluster_template
++        else:
++            ct = cluster_template.ClusterTemplate.get_by_uuid(
++                context, cluster.cluster_template_id)
++        return cls.get_driver_for_cluster_template(ct)
+ 
+     def update_cluster_status(self, context, cluster, use_admin_ctx=False):
+         """Update the cluster status based on underlying orchestration
+@@ -219,6 +255,100 @@ class Driver(object, metaclass=abc.ABCMeta):
+         raise NotImplementedError("Subclasses must implement "
+                                   "'resize_cluster'.")
+ 
++    def validate_cluster_template_create(self, context, cluster_template):
++        """Validate a ClusterTemplate synchronously in magnum-api on create.
++
++        Drivers can override this method and raise a MagnumException
++        (such as InvalidParameterValue) to reject invalid requests with an
++        HTTP 4xx response before the template is persisted.
++
++        :param context: RequestContext for the API request.
++        :param cluster_template: Populated, unsaved ClusterTemplate object.
++        """
++        return None
++
++    def validate_cluster_template_update(self, context, cluster_template,
++                                         changed_fields):
++        """Validate a ClusterTemplate synchronously in magnum-api on update.
++
++        :param context: RequestContext for the API request.
++        :param cluster_template: ClusterTemplate object with patched values
++                                 applied, not yet saved.
++        :param changed_fields: Set of field names modified by the PATCH.
++        """
++        return None
++
++    def validate_cluster_create(self, context, cluster,
++                                master_count=None, node_count=None):
++        """Validate a Cluster synchronously in magnum-api on create.
++
++        :param context: RequestContext for the API request.
++        :param cluster: Populated, unsaved Cluster object with
++                        cluster.cluster_template loaded and inherited
++                        template defaults/labels resolved.
++        :param master_count: Requested initial control-plane node count.
++        :param node_count: Requested initial default worker node count.
++        """
++        return None
++
++    def validate_cluster_update(self, context, cluster, changed_fields,
++                                node_count=None):
++        """Validate a Cluster synchronously in magnum-api on update.
++
++        :param context: RequestContext for the API request.
++        :param cluster: Cloned Cluster object reflecting the proposed patched
++                        attributes.
++        :param changed_fields: Set of field names modified by the PATCH.
++        :param node_count: Proposed target default worker node count.
++        """
++        return None
++
++    def validate_cluster_resize(self, context, cluster, node_count,
++                                nodes_to_remove, nodegroup):
++        """Validate a Cluster resize request synchronously in magnum-api.
++
++        :param context: RequestContext for the API request.
++        :param cluster: Existing Cluster object.
++        :param node_count: Requested target node count for the nodegroup.
++        :param nodes_to_remove: List of instance IDs requested for removal.
++        :param nodegroup: Target NodeGroup object being resized.
++        """
++        return None
++
++    def validate_cluster_upgrade(self, context, cluster, cluster_template,
++                                 max_batch_size, nodegroup):
++        """Validate a Cluster upgrade request synchronously in magnum-api.
++
++        :param context: RequestContext for the API request.
++        :param cluster: Existing Cluster object.
++        :param cluster_template: Target ClusterTemplate object for the upgrade.
++        :param max_batch_size: Requested max_batch_size (or None).
++        :param nodegroup: Target NodeGroup object being upgraded.
++        """
++        return None
++
++    def validate_nodegroup_create(self, context, cluster, nodegroup):
++        """Validate a NodeGroup synchronously in magnum-api on create.
++
++        :param context: RequestContext for the API request.
++        :param cluster: Parent Cluster object.
++        :param nodegroup: Populated, unsaved NodeGroup object with inherited
++                          cluster defaults/labels resolved.
++        """
++        return None
++
++    def validate_nodegroup_update(self, context, cluster, nodegroup,
++                                  changed_fields):
++        """Validate a NodeGroup synchronously in magnum-api on update.
++
++        :param context: RequestContext for the API request.
++        :param cluster: Parent Cluster object.
++        :param nodegroup: NodeGroup object with patched values applied, not
++                          yet persisted.
++        :param changed_fields: Set of field names modified by the PATCH.
++        """
++        return None
++
+     @abc.abstractmethod
+     def create_federation(self, context, federation):
+         raise NotImplementedError("Subclasses must implement "
+diff --git a/magnum/tests/unit/api/controllers/v1/test_cluster.py b/magnum/tests/unit/api/controllers/v1/test_cluster.py
+index a5d12564..5b1dd8c0 100644
+--- a/magnum/tests/unit/api/controllers/v1/test_cluster.py
++++ b/magnum/tests/unit/api/controllers/v1/test_cluster.py
+@@ -24,6 +24,7 @@ from magnum.api.controllers.v1 import cluster as api_cluster
+ from magnum.common import exception
+ from magnum.conductor import api as rpcapi
+ import magnum.conf
++from magnum.drivers.common import driver
+ from magnum import objects
+ from magnum.tests import base
+ from magnum.tests.unit.api import base as api_base
+@@ -599,6 +600,79 @@ class TestPatch(api_base.FunctionalTest):
+         self.assertEqual('application/json', response.content_type)
+         self.assertEqual(202, response.status_code)
+ 
++    @mock.patch.object(driver.Driver, 'get_driver', autospec=True)
++    def test_patch_cluster_driver_validation_called(self, mock_get_driver):
++        fake_driver = mock.create_autospec(driver.Driver, instance=True)
++        mock_get_driver.return_value = fake_driver
++
++        response = self.patch_json(
++            '/clusters/%s' % self.cluster_obj.uuid,
++            [{'path': '/node_count', 'value': 4, 'op': 'replace'},
++             {'path': '/health_status', 'value': 'HEALTHY', 'op': 'replace'}])
++        self.assertEqual(202, response.status_code)
++        fake_driver.validate_cluster_update.assert_called_once()
++        args, kwargs = fake_driver.validate_cluster_update.call_args
++        self.assertEqual('HEALTHY', args[1].health_status)
++        self.assertEqual({'node_count', 'health_status'}, args[2])
++        self.assertEqual(4, kwargs['node_count'])
++
++    @mock.patch.object(driver.Driver, 'get_driver', autospec=True)
++    def test_patch_cluster_driver_validation_rejected(self, mock_get_driver):
++        fake_driver = mock.create_autospec(driver.Driver, instance=True)
++        fake_driver.validate_cluster_update.side_effect = (
++            exception.InvalidParameterValue(err='exceeds server group quota'))
++        mock_get_driver.return_value = fake_driver
++
++        response = self.patch_json(
++            '/clusters/%s' % self.cluster_obj.uuid,
++            [{'path': '/node_count', 'value': 99, 'op': 'replace'}],
++            expect_errors=True)
++        self.assertEqual(400, response.status_int)
++        self.assertIn('exceeds server group quota',
++                      response.json['errors'][0]['detail'])
++        self.mock_cluster_update.assert_not_called()
++
++    @mock.patch.object(driver.Driver, 'get_driver', autospec=True)
++    def test_patch_cluster_zero_node_count_old_microversion_skips_driver(
++            self, mock_get_driver):
++        fake_driver = mock.create_autospec(driver.Driver, instance=True)
++        mock_get_driver.return_value = fake_driver
++
++        response = self.patch_json(
++            '/clusters/%s' % self.cluster_obj.uuid,
++            [{'path': '/node_count', 'value': 0, 'op': 'replace'}],
++            headers={'OpenStack-API-Version': 'container-infra 1.9',
++                     'X-Roles': 'member'},
++            expect_errors=True)
++        self.assertEqual(400, response.status_int)
++        fake_driver.validate_cluster_update.assert_not_called()
++
++    @mock.patch.object(driver.Driver, 'get_driver', autospec=True)
++    def test_patch_cluster_zero_node_count_new_microversion_calls_driver(
++            self, mock_get_driver):
++        fake_driver = mock.create_autospec(driver.Driver, instance=True)
++        mock_get_driver.return_value = fake_driver
++
++        response = self.patch_json(
++            '/clusters/%s' % self.cluster_obj.uuid,
++            [{'path': '/node_count', 'value': 0, 'op': 'replace'}],
++            headers={'OpenStack-API-Version': 'container-infra 1.10',
++                     'X-Roles': 'member'})
++        self.assertEqual(202, response.status_code)
++        fake_driver.validate_cluster_update.assert_called_once()
++        args, kwargs = fake_driver.validate_cluster_update.call_args
++        self.assertEqual({'node_count'}, args[2])
++        self.assertEqual(0, kwargs['node_count'])
++
++    @mock.patch.object(driver.Driver, 'get_driver', autospec=True)
++    def test_patch_cluster_skips_missing_driver(self, mock_get_driver):
++        mock_get_driver.side_effect = exception.ClusterDriverNotSupported(
++            driver_name='removed_driver')
++        response = self.patch_json(
++            '/clusters/%s' % self.cluster_obj.uuid,
++            [{'path': '/node_count', 'value': 4, 'op': 'replace'}])
++        self.assertEqual(202, response.status_code)
++
+ 
+ class TestPost(api_base.FunctionalTest):
+     def setUp(self):
+@@ -1068,6 +1142,45 @@ class TestPost(api_base.FunctionalTest):
+         cluster, timeout = self.mock_cluster_create.call_args
+         self.assertEqual(self.cluster_template.labels, cluster[0].labels)
+ 
++    @mock.patch.object(driver.Driver, 'get_driver', autospec=True)
++    def test_create_cluster_driver_validation_called(self, mock_get_driver):
++        fake_driver = mock.create_autospec(driver.Driver, instance=True)
++        mock_get_driver.return_value = fake_driver
++        bdict = apiutils.cluster_post_data(
++            master_count=3, node_count=2, labels={'kube_tag': 'v1.31.0'})
++        bdict.pop('discovery_url', None)
++        response = self.post_json('/clusters', bdict)
++        self.assertEqual(202, response.status_int)
++        validate_mock = fake_driver.validate_cluster_create
++        validate_mock.assert_called_once()
++        args, kwargs = validate_mock.call_args
++        self.assertEqual({'kube_tag': 'v1.31.0'}, args[1].labels)
++        self.assertEqual(self.cluster_template.uuid,
++                         args[1].cluster_template.uuid)
++        # Omitted optional fields must be safely readable as None
++        self.assertIsNone(args[1].discovery_url)
++        self.assertEqual(3, kwargs['master_count'])
++        self.assertEqual(2, kwargs['node_count'])
++        # RPC cluster object must remain untouched (no attached template)
++        rpc_cluster = self.mock_cluster_create.call_args.args[0]
++        self.assertIsNot(args[1], rpc_cluster)
++        self.assertFalse(rpc_cluster.obj_attr_is_set('cluster_template'))
++
++    @mock.patch.object(driver.Driver, 'get_driver', autospec=True)
++    def test_create_cluster_driver_validation_rejected(self, mock_get_driver):
++        fake_driver = mock.create_autospec(driver.Driver, instance=True)
++        fake_driver.validate_cluster_create.side_effect = (
++            exception.InvalidParameterValue(
++                err='kube_tag label is required'))
++        mock_get_driver.return_value = fake_driver
++        bdict = apiutils.cluster_post_data()
++        response = self.post_json('/clusters', bdict, expect_errors=True)
++        self.assertEqual('application/json', response.content_type)
++        self.assertEqual(400, response.status_int)
++        self.assertIn('kube_tag label is required',
++                      response.json['errors'][0]['detail'])
++        self.mock_cluster_create.assert_not_called()
++
+ 
+ class TestDelete(api_base.FunctionalTest):
+     def setUp(self):
+diff --git a/magnum/tests/unit/api/controllers/v1/test_cluster_actions.py b/magnum/tests/unit/api/controllers/v1/test_cluster_actions.py
+index 22baf556..c1e4fd58 100644
+--- a/magnum/tests/unit/api/controllers/v1/test_cluster_actions.py
++++ b/magnum/tests/unit/api/controllers/v1/test_cluster_actions.py
+@@ -15,8 +15,10 @@ from unittest import mock
+ from oslo_utils import uuidutils
+ 
+ from magnum.common import context as magnum_context
++from magnum.common import exception
+ from magnum.conductor import api as rpcapi
+ import magnum.conf
++from magnum.drivers.common import driver
+ from magnum.tests.unit.api import base as api_base
+ from magnum.tests.unit.objects import utils as obj_utils
+ 
+@@ -167,6 +169,44 @@ class TestClusterResize(api_base.FunctionalTest):
+                                            "X-Roles": "member"})
+         self.assertEqual(202, response.status_code)
+ 
++    @mock.patch.object(driver.Driver, 'get_driver', autospec=True)
++    def test_resize_driver_validation_called(self, mock_get_driver):
++        fake_driver = mock.create_autospec(driver.Driver, instance=True)
++        mock_get_driver.return_value = fake_driver
++
++        response = self.post_json(
++            '/clusters/%s/actions/resize' % self.cluster_obj.uuid,
++            {"node_count": 5, "nodes_to_remove": []},
++            headers={"Openstack-Api-Version": "container-infra 1.10",
++                     "X-Roles": "member"})
++        self.assertEqual(202, response.status_code)
++        fake_driver.validate_cluster_resize.assert_called_once()
++        _ctx, cluster_arg, count_arg, remove_arg, ng_arg = (
++            fake_driver.validate_cluster_resize.call_args.args)
++        self.assertEqual(self.cluster_obj.uuid, cluster_arg.uuid)
++        self.assertEqual(5, count_arg)
++        self.assertEqual([], remove_arg)
++        self.assertEqual(self.cluster_obj.default_ng_worker.uuid, ng_arg.uuid)
++
++    @mock.patch.object(driver.Driver, 'get_driver', autospec=True)
++    def test_resize_driver_validation_rejected(self, mock_get_driver):
++        fake_driver = mock.create_autospec(driver.Driver, instance=True)
++        fake_driver.validate_cluster_resize.side_effect = (
++            exception.InvalidParameterValue(
++                err='node_count exceeds server_group_members quota'))
++        mock_get_driver.return_value = fake_driver
++
++        response = self.post_json(
++            '/clusters/%s/actions/resize' % self.cluster_obj.uuid,
++            {"node_count": 50},
++            headers={"Openstack-Api-Version": "container-infra 1.10",
++                     "X-Roles": "member"},
++            expect_errors=True)
++        self.assertEqual(400, response.status_code)
++        self.assertIn('node_count exceeds server_group_members quota',
++                      response.json['errors'][0]['detail'])
++        self.mock_cluster_resize.assert_not_called()
++
+ 
+ class TestClusterUpgrade(api_base.FunctionalTest):
+     def setUp(self):
+@@ -330,3 +370,65 @@ class TestClusterUpgrade(api_base.FunctionalTest):
+                                            "X-Roles": "member"},
+                                   expect_errors=True)
+         self.assertEqual(409, response.status_code)
++
++    @mock.patch.object(driver.Driver, 'get_driver', autospec=True)
++    def test_upgrade_driver_validation_called(self, mock_get_driver):
++        fake_driver = mock.create_autospec(driver.Driver, instance=True)
++        mock_get_driver.return_value = fake_driver
++
++        cluster_upgrade_req = {
++            "cluster_template": "test_2",
++            "max_batch_size": 2,
++        }
++        response = self.post_json(
++            '/clusters/%s/actions/upgrade' % self.cluster_obj.uuid,
++            cluster_upgrade_req,
++            headers={"Openstack-Api-Version": "container-infra 1.9",
++                     "X-Roles": "member"})
++        self.assertEqual(202, response.status_code)
++        fake_driver.validate_cluster_upgrade.assert_called_once()
++        _ctx, cluster_arg, ct_arg, batch_arg, ng_arg = (
++            fake_driver.validate_cluster_upgrade.call_args.args)
++        self.assertEqual(self.cluster_obj.uuid, cluster_arg.uuid)
++        self.assertEqual(self.cluster_template2.uuid, ct_arg.uuid)
++        self.assertEqual(2, batch_arg)
++        self.assertEqual(self.cluster_obj.default_ng_worker.uuid, ng_arg.uuid)
++
++    @mock.patch.object(driver.Driver, 'get_driver', autospec=True)
++    def test_upgrade_driver_validation_omitted_batch_size_is_none(
++            self, mock_get_driver):
++        fake_driver = mock.create_autospec(driver.Driver, instance=True)
++        mock_get_driver.return_value = fake_driver
++
++        response = self.post_json(
++            '/clusters/%s/actions/upgrade' % self.cluster_obj.uuid,
++            {"cluster_template": "test_2"},
++            headers={"Openstack-Api-Version": "container-infra 1.9",
++                     "X-Roles": "member"})
++        self.assertEqual(202, response.status_code)
++        _ctx, _cluster, _ct, batch_arg, _ng = (
++            fake_driver.validate_cluster_upgrade.call_args.args)
++        self.assertIsNone(batch_arg)
++        self.assertIsNone(self.mock_cluster_upgrade.call_args.args[2])
++
++    @mock.patch.object(driver.Driver, 'get_driver', autospec=True)
++    def test_upgrade_driver_validation_rejected(self, mock_get_driver):
++        fake_driver = mock.create_autospec(driver.Driver, instance=True)
++        fake_driver.validate_cluster_upgrade.side_effect = (
++            exception.InvalidParameterValue(
++                err='cannot skip Kubernetes minor versions'))
++        mock_get_driver.return_value = fake_driver
++
++        cluster_upgrade_req = {
++            "cluster_template": "test_2",
++        }
++        response = self.post_json(
++            '/clusters/%s/actions/upgrade' % self.cluster_obj.uuid,
++            cluster_upgrade_req,
++            headers={"Openstack-Api-Version": "container-infra 1.9",
++                     "X-Roles": "member"},
++            expect_errors=True)
++        self.assertEqual(400, response.status_code)
++        self.assertIn('cannot skip Kubernetes minor versions',
++                      response.json['errors'][0]['detail'])
++        self.mock_cluster_upgrade.assert_not_called()
+diff --git a/magnum/tests/unit/api/controllers/v1/test_cluster_template.py b/magnum/tests/unit/api/controllers/v1/test_cluster_template.py
+index 62d9c87c..c79bc0d6 100644
+--- a/magnum/tests/unit/api/controllers/v1/test_cluster_template.py
++++ b/magnum/tests/unit/api/controllers/v1/test_cluster_template.py
+@@ -24,6 +24,7 @@ from magnum.api import attr_validator
+ from magnum.api.controllers.v1 import cluster_template as api_cluster_template
+ from magnum.common import exception
+ from magnum.common import policy as magnum_policy
++from magnum.drivers.common import driver
+ from magnum.tests import base
+ from magnum.tests.unit.api import base as api_base
+ from magnum.tests.unit.api import utils as apiutils
+@@ -624,6 +625,72 @@ class TestPatch(api_base.FunctionalTest):
+                                    expect_errors=True)
+         self.assertEqual(200, response.status_int)
+ 
++    @mock.patch.object(driver.Driver, 'get_driver', autospec=True)
++    def test_update_cluster_template_driver_validation_called(
++            self, mock_get_driver):
++        fake_driver = mock.create_autospec(driver.Driver, instance=True)
++        mock_get_driver.return_value = fake_driver
++
++        response = self.patch_json(
++            '/clustertemplates/%s' % self.cluster_template.uuid,
++            [{'path': '/labels', 'value': "{'kube_tag': 'v1.31.0'}",
++              'op': 'replace'}])
++        self.assertEqual(200, response.status_int)
++        fake_driver.validate_cluster_template_update.assert_called_once()
++        _ctx, ct_arg, changed = (
++            fake_driver.validate_cluster_template_update.call_args.args)
++        self.assertEqual({'kube_tag': 'v1.31.0'}, ct_arg.labels)
++        self.assertEqual({'labels'}, changed)
++
++    @mock.patch.object(driver.Driver, 'get_driver', autospec=True)
++    def test_update_cluster_template_driver_validation_rejected(
++            self, mock_get_driver):
++        fake_driver = mock.create_autospec(driver.Driver, instance=True)
++        fake_driver.validate_cluster_template_update.side_effect = (
++            exception.InvalidParameterValue(err='unsupported label'))
++        mock_get_driver.return_value = fake_driver
++
++        response = self.patch_json(
++            '/clustertemplates/%s' % self.cluster_template.uuid,
++            [{'path': '/name', 'value': 'should-not-save', 'op': 'replace'}],
++            expect_errors=True)
++        self.assertEqual(400, response.status_int)
++        self.assertIn('unsupported label',
++                      response.json['errors'][0]['detail'])
++        refreshed = self.get_json(
++            '/clustertemplates/%s' % self.cluster_template.uuid)
++        self.assertNotEqual('should-not-save', refreshed['name'])
++
++    def test_update_cluster_template_invalid_driver_rejected(self):
++        response = self.patch_json(
++            '/clustertemplates/%s' % self.cluster_template.uuid,
++            [{'path': '/driver', 'value': 'nonexistent_driver',
++              'op': 'replace'}],
++            expect_errors=True)
++        self.assertEqual(400, response.status_int)
++        self.assertTrue(response.json['errors'])
++
++    def test_update_cluster_template_remove_driver_unsupported_rejected(self):
++        self.cluster_template.driver = 'existing_driver'
++        self.cluster_template.cluster_distro = 'unsupported_os'
++        self.cluster_template.save()
++        response = self.patch_json(
++            '/clustertemplates/%s' % self.cluster_template.uuid,
++            [{'path': '/driver', 'op': 'remove'}],
++            expect_errors=True)
++        self.assertEqual(400, response.status_int)
++        self.assertTrue(response.json['errors'])
++
++    def test_update_cluster_template_non_driver_field_skips_missing_driver(
++            self):
++        self.cluster_template.driver = 'removed_legacy_driver'
++        self.cluster_template.save()
++        response = self.patch_json(
++            '/clustertemplates/%s' % self.cluster_template.uuid,
++            [{'path': '/name', 'value': 'legacy-renamed', 'op': 'replace'}])
++        self.assertEqual(200, response.status_int)
++        self.assertEqual('legacy-renamed', response.json['name'])
++
+ 
+ class TestPost(api_base.FunctionalTest):
+ 
+@@ -1177,8 +1244,12 @@ class TestPost(api_base.FunctionalTest):
+             response.json['created_at']).replace(tzinfo=None)
+         self.assertEqual(test_time, return_created_at)
+ 
++    @mock.patch.object(driver.Driver, 'get_driver', autospec=True)
+     @mock.patch('magnum.api.attr_validator.validate_image')
+-    def test_create_cluster_template_with_driver_name(self, mock_image_data):
++    def test_create_cluster_template_with_driver_name(
++            self, mock_image_data, mock_get_driver):
++        mock_get_driver.return_value = mock.create_autospec(
++            driver.Driver, instance=True)
+         mock_image = {'name': 'mock_name',
+                       'os_distro': 'fedora-coreos',
+                       'magnum_driver': 'mock_driver'}
+@@ -1189,6 +1260,50 @@ class TestPost(api_base.FunctionalTest):
+         self.assertEqual(resp.json['driver'],
+                          mock_image.get('magnum_driver'))
+ 
++    @mock.patch.object(driver.Driver, 'get_driver', autospec=True)
++    @mock.patch('magnum.api.attr_validator.validate_image', autospec=True)
++    def test_create_cluster_template_driver_validation_called(
++            self, mock_image_data, mock_get_driver):
++        fake_driver = mock.create_autospec(driver.Driver, instance=True)
++        mock_get_driver.return_value = fake_driver
++        mock_image_data.return_value = {'name': 'mock_name',
++                                        'os_distro': 'ubuntu'}
++        bdict = apiutils.cluster_template_post_data(
++            labels={'kube_tag': 'v1.31.0'})
++        bdict.pop('fixed_network', None)
++        bdict.pop('tags', None)
++        resp = self.post_json('/clustertemplates', bdict)
++        self.assertEqual(201, resp.status_int)
++        validate_mock = fake_driver.validate_cluster_template_create
++        validate_mock.assert_called_once()
++        _ctx, ct_arg = validate_mock.call_args.args
++        self.assertEqual({'kube_tag': 'v1.31.0'}, ct_arg.labels)
++        # Omitted optional fields must be safely readable as None
++        self.assertIsNone(ct_arg.fixed_network)
++        self.assertIsNone(ct_arg.tags)
++
++    @mock.patch.object(driver.Driver, 'get_driver', autospec=True)
++    @mock.patch('magnum.api.attr_validator.validate_image', autospec=True)
++    def test_create_cluster_template_driver_validation_rejected(
++            self, mock_image_data, mock_get_driver):
++        fake_driver = mock.create_autospec(driver.Driver, instance=True)
++        fake_driver.validate_cluster_template_create.side_effect = (
++            exception.InvalidParameterValue(
++                err='kube_tag label is required'))
++        mock_get_driver.return_value = fake_driver
++        mock_image_data.return_value = {'name': 'mock_name',
++                                        'os_distro': 'ubuntu'}
++        with mock.patch.object(
++                self.dbapi, 'create_cluster_template',
++                wraps=self.dbapi.create_cluster_template) as cc_mock:
++            bdict = apiutils.cluster_template_post_data()
++            resp = self.post_json(
++                '/clustertemplates', bdict, expect_errors=True)
++            self.assertEqual(400, resp.status_int)
++            self.assertIn('kube_tag label is required',
++                          resp.json['errors'][0]['detail'])
++            self.assertFalse(cc_mock.called)
++
+ 
+ class TestDelete(api_base.FunctionalTest):
+ 
+diff --git a/magnum/tests/unit/api/controllers/v1/test_nodegroup.py b/magnum/tests/unit/api/controllers/v1/test_nodegroup.py
+index 68304a10..eead732d 100644
+--- a/magnum/tests/unit/api/controllers/v1/test_nodegroup.py
++++ b/magnum/tests/unit/api/controllers/v1/test_nodegroup.py
+@@ -20,8 +20,10 @@ from oslo_utils import timeutils
+ from oslo_utils import uuidutils
+ 
+ from magnum.api.controllers.v1 import nodegroup as api_nodegroup
++from magnum.common import exception
+ from magnum.conductor import api as rpcapi
+ import magnum.conf
++from magnum.drivers.common import driver
+ from magnum import objects
+ from magnum.tests import base
+ from magnum.tests.unit.api import base as api_base
+@@ -475,6 +477,39 @@ class TestPost(NodeGroupControllerTest):
+         (cluster, ng), _ = self.mock_ng_create.call_args
+         self.assertEqual(cluster.labels, ng.labels)
+ 
++    @mock.patch.object(driver.Driver, 'get_driver', autospec=True)
++    def test_create_ng_driver_validation_called(self, mock_get_driver):
++        fake_driver = mock.create_autospec(driver.Driver, instance=True)
++        mock_get_driver.return_value = fake_driver
++
++        ng_dict = apiutils.nodegroup_post_data(name='worker-pool')
++        ng_dict.pop('docker_volume_size', None)
++        response = self.post_json(self.url, ng_dict)
++        self.assertEqual(202, response.status_int)
++        fake_driver.validate_nodegroup_create.assert_called_once()
++        _ctx, cluster_arg, ng_arg = (
++            fake_driver.validate_nodegroup_create.call_args.args)
++        self.assertEqual(self.cluster.uuid, cluster_arg.uuid)
++        self.assertEqual('worker-pool', ng_arg.name)
++        # Omitted optional fields must be safely readable as None
++        self.assertIsNone(ng_arg.docker_volume_size)
++        self.assertIsNone(ng_arg.version)
++        self.assertIsNone(ng_arg.stack_id)
++
++    @mock.patch.object(driver.Driver, 'get_driver', autospec=True)
++    def test_create_ng_driver_validation_rejected(self, mock_get_driver):
++        fake_driver = mock.create_autospec(driver.Driver, instance=True)
++        fake_driver.validate_nodegroup_create.side_effect = (
++            exception.InvalidParameterValue(err='flavor too small'))
++        mock_get_driver.return_value = fake_driver
++
++        ng_dict = apiutils.nodegroup_post_data(name='worker-pool')
++        response = self.post_json(self.url, ng_dict, expect_errors=True)
++        self.assertEqual(400, response.status_int)
++        self.assertIn('flavor too small',
++                      response.json['errors'][0]['detail'])
++        self.mock_ng_create.assert_not_called()
++
+ 
+ class TestDelete(NodeGroupControllerTest):
+ 
+@@ -736,6 +771,39 @@ class TestPatch(NodeGroupControllerTest):
+                                    expect_errors=True)
+         self.assertEqual(406, response.status_code)
+ 
++    @mock.patch.object(driver.Driver, 'get_driver', autospec=True)
++    def test_patch_ng_driver_validation_called(self, mock_get_driver):
++        fake_driver = mock.create_autospec(driver.Driver, instance=True)
++        mock_get_driver.return_value = fake_driver
++
++        response = self.patch_json(
++            self.url + self.nodegroup.uuid,
++            [{'path': '/max_node_count', 'value': 4, 'op': 'replace'}])
++        self.assertEqual(202, response.status_code)
++        fake_driver.validate_nodegroup_update.assert_called_once()
++        _ctx, cluster_arg, ng_arg, changed = (
++            fake_driver.validate_nodegroup_update.call_args.args)
++        self.assertEqual(self.cluster.uuid, cluster_arg.uuid)
++        self.assertEqual(4, ng_arg.max_node_count)
++        self.assertEqual({'max_node_count'}, changed)
++
++    @mock.patch.object(driver.Driver, 'get_driver', autospec=True)
++    def test_patch_ng_driver_validation_rejected(self, mock_get_driver):
++        fake_driver = mock.create_autospec(driver.Driver, instance=True)
++        fake_driver.validate_nodegroup_update.side_effect = (
++            exception.InvalidParameterValue(
++                err='max_node_count exceeds quota'))
++        mock_get_driver.return_value = fake_driver
++
++        response = self.patch_json(
++            self.url + self.nodegroup.uuid,
++            [{'path': '/max_node_count', 'value': 50, 'op': 'replace'}],
++            expect_errors=True)
++        self.assertEqual(400, response.status_code)
++        self.assertIn('max_node_count exceeds quota',
++                      response.json['errors'][0]['detail'])
++        self.mock_ng_update.assert_not_called()
++
+ 
+ class TestNodeGroupPolicyEnforcement(NodeGroupControllerTest):
+     def setUp(self):
+diff --git a/magnum/tests/unit/api/test_validation.py b/magnum/tests/unit/api/test_validation.py
+index 8a577938..9b1207bf 100644
+--- a/magnum/tests/unit/api/test_validation.py
++++ b/magnum/tests/unit/api/test_validation.py
+@@ -16,6 +16,8 @@
+ import importlib
+ from unittest import mock
+ 
++import pecan
++
+ from magnum.api import validation as v
+ from magnum.common import exception
+ import magnum.conf
+@@ -384,3 +386,73 @@ class TestValidation(base.BaseTestCase):
+             else:
+                 self.assertRaises(exception.InvalidParameterValue,
+                                   v.validate_cluster_properties, set([field]))
++
++    @mock.patch(
++        'magnum.drivers.common.driver.Driver.get_driver', autospec=True)
++    @mock.patch('pecan.request', autospec=pecan.Request)
++    @mock.patch('magnum.objects.ClusterTemplate.get', autospec=True)
++    def test_enforce_cluster_type_supported_passes_driver(
++            self, mock_ct_get, mock_pecan_request, mock_get_driver):
++        mock_pecan_request.context = mock.Mock()
++        ct = obj_utils.get_test_cluster_template(
++            mock_pecan_request.context, uuid='ct-uuid',
++            coe='kubernetes', cluster_distro='ubuntu', server_type='vm',
++            driver='custom_driver')
++        mock_ct_get.return_value = ct
++        mock_get_driver.return_value = mock.MagicMock()
++
++        @v.enforce_cluster_type_supported()
++        def test(self, cluster):
++            pass
++
++        cluster = mock.MagicMock(cluster_template_id='ct-uuid')
++        test(self, cluster)
++
++        mock_get_driver.assert_called_once_with(
++            'vm', 'ubuntu', 'kubernetes', 'custom_driver')
++
++    @mock.patch(
++        'magnum.drivers.common.driver.Driver.get_driver_for_cluster_template',
++        autospec=True)
++    def test_get_driver_for_cluster_template_ignore_missing(
++            self, mock_get_driver):
++        ctx = mock.Mock()
++        # Real VersionedObject without uuid set exercises _get_object_uuid
++        ct = objects.ClusterTemplate(
++            ctx, server_type='vm', cluster_distro='ubuntu', coe='kubernetes')
++        mock_get_driver.side_effect = exception.ClusterDriverNotSupported(
++            driver_name='missing')
++
++        self.assertIsNone(
++            v.get_driver_for_cluster_template(ct, ignore_missing=True))
++        self.assertRaises(
++            exception.ClusterDriverNotSupported,
++            v.get_driver_for_cluster_template, ct, ignore_missing=False)
++
++    @mock.patch(
++        'magnum.drivers.common.driver.Driver.get_driver_for_cluster',
++        autospec=True)
++    def test_get_driver_for_cluster_ignore_missing(self, mock_get_driver):
++        ctx = mock.Mock()
++        # Real VersionedObject without uuid set exercises _get_object_uuid
++        cluster = objects.Cluster(ctx, name='test-cluster')
++        mock_get_driver.side_effect = exception.ClusterTypeNotSupported(
++            server_type='vm', os='ubuntu', coe='kubernetes')
++
++        self.assertIsNone(
++            v.get_driver_for_cluster(ctx, cluster, ignore_missing=True))
++        self.assertRaises(
++            exception.ClusterTypeNotSupported,
++            v.get_driver_for_cluster, ctx, cluster, ignore_missing=False)
++
++    def test_prepare_object_for_validation_populates_unset_fields(self):
++        ctx = mock.Mock()
++        ct = objects.ClusterTemplate(
++            ctx, coe='kubernetes', image_id='img', name='tpl')
++        prepared = v.prepare_object_for_validation(ct)
++        self.assertIsNone(prepared.flavor_id)
++        self.assertIsNone(prepared.driver)
++        self.assertTrue(prepared.floating_ip_enabled)
++        self.assertFalse(prepared.public)
++        self.assertFalse(ct.obj_attr_is_set('flavor_id'))
++        self.assertEqual(ct.obj_what_changed(), prepared.obj_what_changed())
+diff --git a/magnum/tests/unit/drivers/test_driver.py b/magnum/tests/unit/drivers/test_driver.py
+new file mode 100644
+index 00000000..0051781b
+--- /dev/null
++++ b/magnum/tests/unit/drivers/test_driver.py
+@@ -0,0 +1,198 @@
++# Licensed under the Apache License, Version 2.0 (the "License"); you may
++# not use this file except in compliance with the License. You may obtain
++# a copy of the License at
++#
++#      http://www.apache.org/licenses/LICENSE-2.0
++#
++# Unless required by applicable law or agreed to in writing, software
++# distributed under the License is distributed on an "AS IS" BASIS, WITHOUT
++# WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied. See the
++# License for the specific language governing permissions and limitations
++# under the License.
++
++from unittest import mock
++
++from magnum.common import context
++from magnum.common import exception
++from magnum.drivers.common import driver
++from magnum import objects
++from magnum.tests import base
++
++
++class _DummyDriver(driver.Driver):
++
++    @property
++    def provides(self):
++        return []
++
++    def create_cluster(self, context, cluster, cluster_create_timeout):
++        pass
++
++    def update_cluster(self, context, cluster, scale_manager=None,
++                       rollback=False):
++        pass
++
++    def upgrade_cluster(self, context, cluster, cluster_template,
++                        max_batch_size, nodegroup, scale_manager=None,
++                        rollback=False):
++        pass
++
++    def delete_cluster(self, context, cluster):
++        pass
++
++    def resize_cluster(self, context, cluster, resize_manager,
++                       node_count, nodes_to_remove, nodegroup=None):
++        pass
++
++    def create_nodegroup(self, context, cluster, nodegroup):
++        pass
++
++    def update_nodegroup(self, context, cluster, nodegroup):
++        pass
++
++    def delete_nodegroup(self, context, cluster, nodegroup):
++        pass
++
++    def create_federation(self, context, federation):
++        pass
++
++    def update_federation(self, context, federation):
++        pass
++
++    def delete_federation(self, context, federation):
++        pass
++
++
++class TestDriverValidationHooks(base.TestCase):
++
++    @mock.patch.object(driver.Driver, 'get_driver', autospec=True)
++    def test_get_driver_for_cluster_template(self, mock_get_driver):
++        ct = mock.MagicMock(
++            server_type='vm',
++            cluster_distro='ubuntu',
++            coe='kubernetes',
++            driver='k8s_capi_v1',
++        )
++        expected = mock.MagicMock()
++        mock_get_driver.return_value = expected
++
++        result = driver.Driver.get_driver_for_cluster_template(ct)
++
++        self.assertIs(expected, result)
++        mock_get_driver.assert_called_once_with(
++            'vm', 'ubuntu', 'kubernetes', 'k8s_capi_v1')
++
++    def test_default_validation_hooks_are_noops(self):
++        drv = _DummyDriver()
++        ctx = mock.MagicMock()
++        ct = mock.MagicMock()
++        cluster = mock.MagicMock()
++        ng = mock.MagicMock()
++
++        self.assertIsNone(drv.validate_cluster_template_create(ctx, ct))
++        self.assertIsNone(
++            drv.validate_cluster_template_update(ctx, ct, {'labels'}))
++        self.assertIsNone(
++            drv.validate_cluster_create(
++                ctx, cluster, master_count=1, node_count=2))
++        self.assertIsNone(
++            drv.validate_cluster_update(
++                ctx, cluster, {'node_count'}, node_count=3))
++        self.assertIsNone(
++            drv.validate_cluster_resize(ctx, cluster, 3, [], ng))
++        self.assertIsNone(
++            drv.validate_cluster_upgrade(ctx, cluster, ct, 1, ng))
++        self.assertIsNone(drv.validate_nodegroup_create(ctx, cluster, ng))
++        self.assertIsNone(
++            drv.validate_nodegroup_update(
++                ctx, cluster, ng, {'max_node_count'}))
++
++    @mock.patch.object(driver.Driver, 'get_driver', autospec=True)
++    def test_get_driver_for_cluster_template_unset_driver(
++            self, mock_get_driver):
++        ctx = context.RequestContext(is_admin=False)
++        ct = objects.ClusterTemplate(
++            ctx, server_type='vm', cluster_distro='ubuntu', coe='kubernetes')
++        driver.Driver.get_driver_for_cluster_template(ct)
++        mock_get_driver.assert_called_once_with(
++            'vm', 'ubuntu', 'kubernetes', None)
++
++    @mock.patch.object(driver.Driver, 'get_driver', autospec=True)
++    def test_get_driver_for_cluster_reuses_loaded_template(
++            self, mock_get_driver):
++        ctx = context.RequestContext(is_admin=False)
++        ct = objects.ClusterTemplate(
++            ctx, server_type='vm', cluster_distro='ubuntu', coe='kubernetes',
++            driver='k8s_capi_v1')
++        cluster = objects.Cluster(ctx, cluster_template=ct)
++        with mock.patch.object(
++                objects.ClusterTemplate, 'get_by_uuid',
++                autospec=True) as mock_get_ct:
++            driver.Driver.get_driver_for_cluster(ctx, cluster)
++            mock_get_ct.assert_not_called()
++        mock_get_driver.assert_called_once_with(
++            'vm', 'ubuntu', 'kubernetes', 'k8s_capi_v1')
++
++    def test_get_driver_rejects_disabled_named_driver(self):
++        self.config(disabled_drivers=['disabled_drv'], group='drivers')
++        self.assertRaises(
++            exception.ClusterDriverNotSupported,
++            driver.Driver.get_driver,
++            'vm', 'ubuntu', 'kubernetes', 'disabled_drv')
++
++    @mock.patch('stevedore.driver.DriverManager', autospec=True)
++    def test_get_driver_rejects_unenabled_beta_named_driver(
++            self, mock_driver_manager):
++        class _BetaDriver(_DummyDriver):
++            beta = True
++
++        mock_driver_manager.return_value.driver = _BetaDriver
++        self.config(enabled_beta_drivers=[], group='drivers')
++        self.assertRaises(
++            exception.ClusterTypeNotSupported,
++            driver.Driver.get_driver,
++            'vm', 'ubuntu', 'kubernetes', 'beta_drv')
++
++        self.config(enabled_beta_drivers=['beta_drv'], group='drivers')
++        res = driver.Driver.get_driver(
++            'vm', 'ubuntu', 'kubernetes', 'beta_drv')
++        self.assertIsInstance(res, _BetaDriver)
++
++    @mock.patch.object(driver.Driver, 'get_driver', autospec=True)
++    def test_get_driver_for_cluster_mock_cluster_fetches_template(
++            self, mock_get_driver):
++        ctx = context.RequestContext(is_admin=False)
++        ct = objects.ClusterTemplate(
++            ctx, uuid='11111111-1111-1111-1111-111111111111',
++            server_type='vm', cluster_distro='ubuntu', coe='kubernetes',
++            driver='k8s_capi_v1')
++        mock_cluster = mock.MagicMock(cluster_template_id=ct.uuid)
++        with mock.patch.object(
++                objects.ClusterTemplate, 'get_by_uuid',
++                autospec=True, return_value=ct) as mock_get_ct:
++            driver.Driver.get_driver_for_cluster(ctx, mock_cluster)
++            mock_get_ct.assert_called_once_with(ctx, ct.uuid)
++        mock_get_driver.assert_called_once_with(
++            'vm', 'ubuntu', 'kubernetes', 'k8s_capi_v1')
++
++    @mock.patch.object(driver.Driver, 'get_driver', autospec=True)
++    def test_get_driver_for_cluster_refetches_stale_template(
++            self, mock_get_driver):
++        ctx = context.RequestContext(is_admin=False)
++        old_ct = objects.ClusterTemplate(
++            ctx, uuid='11111111-1111-1111-1111-111111111111',
++            server_type='vm', cluster_distro='ubuntu', coe='kubernetes',
++            driver='old_drv')
++        new_ct = objects.ClusterTemplate(
++            ctx, uuid='22222222-2222-2222-2222-222222222222',
++            server_type='vm', cluster_distro='ubuntu', coe='kubernetes',
++            driver='new_drv')
++        cluster = objects.Cluster(
++            ctx, cluster_template_id=new_ct.uuid, cluster_template=old_ct)
++        with mock.patch.object(
++                objects.ClusterTemplate, 'get_by_uuid',
++                autospec=True, return_value=new_ct) as mock_get_ct:
++            driver.Driver.get_driver_for_cluster(ctx, cluster)
++            mock_get_ct.assert_called_once_with(ctx, new_ct.uuid)
++        mock_get_driver.assert_called_once_with(
++            'vm', 'ubuntu', 'kubernetes', 'new_drv')
+diff --git a/releasenotes/notes/api-validation-with-driver-9a4e7c2d8f1b3056.yaml b/releasenotes/notes/api-validation-with-driver-9a4e7c2d8f1b3056.yaml
+new file mode 100644
+index 00000000..0ef96194
+--- /dev/null
++++ b/releasenotes/notes/api-validation-with-driver-9a4e7c2d8f1b3056.yaml
+@@ -0,0 +1,21 @@
++---
++features:
++  - |
++    Added synchronous API-level driver validation hooks on
++    ``magnum.drivers.common.driver.Driver`` for cluster templates
++    (``validate_cluster_template_create``,
++    ``validate_cluster_template_update``), clusters
++    (``validate_cluster_create``, ``validate_cluster_update``,
++    ``validate_cluster_resize``, ``validate_cluster_upgrade``), and node groups
++    (``validate_nodegroup_create``, ``validate_nodegroup_update``).
++    ``magnum-api`` invokes these hooks before persisting changes or dispatching
++    asynchronous conductor RPCs so drivers can reject invalid requests
++    immediately with HTTP 4xx errors. All base hooks default to no-ops for
++    backwards compatibility.
++fixes:
++  - |
++    Updated ``enforce_cluster_type_supported`` and
++    ``enforce_cluster_master_size_supported`` to honor
++    ``cluster_template.driver`` when resolving the cluster driver, and enforced
++    ``[drivers]/disabled_drivers`` and ``[drivers]/enabled_beta_drivers`` when
++    loading a driver explicitly by name.
+-- 
+2.43.0
+

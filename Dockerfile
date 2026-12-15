@@ -16,7 +16,7 @@ RUN \
 uv pip install \
     --constraint /upper-constraints\.txt \
         /src/magnum \
-        magnum-cluster-api==0.40.0
+        magnum-cluster-api==0.41.0
 EOF
 
 FROM ghcr.io/vexxhost/python-base:2024.1@sha256:10ecb23dc4c0d8c99c1593a7114a707b213ba3eb374c84e117ee845c91383348

@@ -10,7 +10,7 @@ ADD https://get.helm.sh/helm-v${HELM_VERSION}-${TARGETOS}-${TARGETARCH}.tar.gz /
 RUN tar -xzf /helm.tar.gz
 RUN mv /${TARGETOS}-${TARGETARCH}/helm /usr/bin/helm
 
-FROM ghcr.io/vexxhost/openstack-venv-builder:2023.2@sha256:a848d4fb046178b01d103c1df8747e70d080f6f03f5b8f3125db8987288ccf44 AS build
+FROM ghcr.io/vexxhost/openstack-venv-builder:2023.2@sha256:b3e9d7add8ec8147869ca2ba94a6787b7802bbee5841979fbf009dce622ffbea AS build
 RUN \
   --mount=type=bind,from=magnum,source=/,target=/src/magnum,readwrite <<EOF bash -xe
 uv pip install \
@@ -19,7 +19,7 @@ uv pip install \
         magnum-cluster-api==0.41.0
 EOF
 
-FROM ghcr.io/vexxhost/python-base:2023.2@sha256:46eb7fd77c0c2149292c9301a5aa45ee12c174ac5a7e4220f3c44061c252c752
+FROM ghcr.io/vexxhost/python-base:2023.2@sha256:132f0e523809639c72ecc5bc3a81ab7bdd149c84cb57e86c46d8dce6797e25eb
 RUN \
     groupadd -g 42424 magnum && \
     useradd -u 42424 -g 42424 -M -d /var/lib/magnum -s /usr/sbin/nologin -c "Magnum User" magnum && \

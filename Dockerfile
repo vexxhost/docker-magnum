@@ -10,7 +10,7 @@ ADD https://get.helm.sh/helm-v${HELM_VERSION}-${TARGETOS}-${TARGETARCH}.tar.gz /
 RUN tar -xzf /helm.tar.gz
 RUN mv /${TARGETOS}-${TARGETARCH}/helm /usr/bin/helm
 
-FROM ghcr.io/vexxhost/openstack-venv-builder:2024.2@sha256:d4024625955e2a4fe4606c821486844d97d199db1128ce7697929c63914686f2 AS build
+FROM ghcr.io/vexxhost/openstack-venv-builder:2024.2@sha256:68f786628e6b587ee0ba6386b7cf25c1730ec8d0f967a60e2a663e9385f5ae94 AS build
 RUN \
   --mount=type=bind,from=magnum,source=/,target=/src/magnum,readwrite <<EOF bash -xe
 uv pip install \

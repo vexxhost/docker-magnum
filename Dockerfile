@@ -19,7 +19,7 @@ uv pip install \
         magnum-cluster-api==0.41.0
 EOF
 
-FROM ghcr.io/vexxhost/python-base:2023.2@sha256:ea801f5fb7b7202df2d7521b11a8c40be6f98c982e3cf171568f46e969a15aac
+FROM ghcr.io/vexxhost/python-base:2023.2@sha256:cffbd35aa99729a2331c572882409cedf6592040f843aa8836b7c4310f516ff3
 RUN \
     groupadd -g 42424 magnum && \
     useradd -u 42424 -g 42424 -M -d /var/lib/magnum -s /usr/sbin/nologin -c "Magnum User" magnum && \
